@@ -1,4 +1,4 @@
-import { useContext, type PointerEventHandler } from 'react'
+import { useContext, type PointerEventHandler, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, Ellipsis, Palette, Pencil, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -16,8 +16,12 @@ import {
   ContextMenuSeparator
 } from '@/components/ui/context-menu'
 import { useTranslate } from '@/i18n/use-translate'
-import { useFolderAttention, type FolderReview } from './bot-folder-attention'
+import { useFolderAttention, useFolderRunning, type FolderReview } from './bot-folder-attention'
+import { AgentQuestionIcon } from '@/components/agent/status/AgentQuestionIcon'
+import { AgentWorkingSpinner } from '@/components/agent/status/AgentWorkingSpinner'
+import { FilledBellIcon } from '@/components/sidebar/workspace-card/identity/worktree-card-glyphs'
 import { saveFolders, toggleBotFolder } from './bot-folder-storage'
+import { rowMembers } from './folder-filter-state'
 import { reorderFolder, type FolderRow } from './bot-sidebar-folders'
 import { cn } from '@/lib/class-names'
 import { isSecondaryAppWindow } from '@/lib/workspace/ownership/window-ownership-client'
@@ -82,7 +86,18 @@ function FolderActions({ row, context = false }: { row: FolderRow<Entry>; contex
   )
 }
 
-function FolderSize({ members }: { members: Entry[] }) {
+/** Counts above nine read as `9+`; the aria-label and title still carry the real number. */
+function clampCount(count: number): string {
+  return count > 9 ? '9+' : String(count)
+}
+
+/** A row outside the section (tests, fixtures) has no filter state to toggle. */
+const noop = (): void => {}
+
+const FOLDER_BADGE_CLASS =
+  'ml-1.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-sm outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50'
+
+function FolderSize({ members }: { members: readonly Entry[] }) {
   const count = members.length
   const t = useTranslate()
   return (
@@ -94,34 +109,131 @@ function FolderSize({ members }: { members: Entry[] }) {
   )
 }
 
-/** A folded folder's second line: what waits on the owner, as a bot's line says it, else its size. */
-function FoldedLine({
-  members,
-  permissions,
-  onReview
+/** One badge: the app's glyph for a state, its count, and what a click does. */
+type FolderBadge = {
+  key: string
+  count: number
+  label: string
+  tone: string
+  glyph: ReactNode
+  pressed?: boolean
+  onClick: () => void
+}
+
+/** A folder's second line: its size, then four badges — needs you (opens the review), working
+ *  bots (the global running filter), working sessions (this folder's running filter), and unread
+ *  finished sessions (opens the first, then the next on each click). Dot and spinner both count
+ *  from the agent-status projection: bots with a working session (one per bot), and working
+ *  sessions (one per pane key). */
+function FolderBadges({
+  needsYou,
+  waiting,
+  runningBots,
+  runningSessions,
+  doneUnread,
+  globalPressed,
+  folderPressed,
+  onReview,
+  onToggleGlobal,
+  onToggleFolder,
+  onJumpDone
 }: {
-  members: Entry[]
-  permissions: ReadonlySet<string>
+  needsYou: number
+  waiting: () => FolderReview
+  runningBots: number
+  runningSessions: number
+  doneUnread: number
+  globalPressed: boolean
+  folderPressed: boolean
   onReview: (review: FolderReview) => void
+  onToggleGlobal: () => void
+  onToggleFolder: () => void
+  onJumpDone: () => void
 }) {
   const t = useTranslate()
-  const { count, waiting } = useFolderAttention(members, permissions)
-  if (!count) {
-    return <FolderSize members={members} />
+  const badges: FolderBadge[] = []
+  if (needsYou > 0) {
+    badges.push({
+      key: 'needs',
+      count: needsYou,
+      label:
+        needsYou === 1
+          ? t('bots.folders.one', '1 needs you')
+          : t('bots.folders.many', '{{count}} need you', { count: needsYou }),
+      tone: 'text-agent-question-text tabular-nums',
+      glyph: <AgentQuestionIcon className="size-3 shrink-0" />,
+      onClick: () => onReview(waiting())
+    })
+  }
+  if (runningBots > 0) {
+    badges.push({
+      key: 'running-bots',
+      count: runningBots,
+      label: t('bots.folders.running', '{{count}} bots running', {
+        count: runningBots,
+        defaultValue_one: '1 bot running'
+      }),
+      tone: 'text-agent-working-text tabular-nums',
+      glyph: (
+        <span
+          className={cn(
+            'size-1.5 shrink-0 rounded-full bg-agent-working',
+            !globalPressed && 'animate-pulse'
+          )}
+        />
+      ),
+      pressed: globalPressed,
+      onClick: onToggleGlobal
+    })
+  }
+  if (runningSessions > 0) {
+    badges.push({
+      key: 'running-sessions',
+      count: runningSessions,
+      label: t('bots.folders.sessions', '{{count}} running sessions', {
+        count: runningSessions,
+        defaultValue_one: '1 running session'
+      }),
+      tone: 'text-agent-working-text tabular-nums',
+      glyph: <AgentWorkingSpinner size={8} />,
+      pressed: folderPressed,
+      onClick: onToggleFolder
+    })
+  }
+  if (doneUnread > 0) {
+    badges.push({
+      key: 'done-unread',
+      count: doneUnread,
+      label: t('bots.folders.doneUnread', '{{count}} unread finished', {
+        count: doneUnread,
+        defaultValue_one: '1 unread finished'
+      }),
+      tone: 'text-unread-bell tabular-nums',
+      glyph: <FilledBellIcon className="size-3 shrink-0 text-unread-bell" />,
+      onClick: onJumpDone
+    })
   }
   return (
-    <button
-      type="button"
-      className="min-w-0 cursor-pointer truncate rounded-sm outline-none hover:text-foreground hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
-      onClick={(event) => {
-        event.stopPropagation()
-        onReview(waiting())
-      }}
-    >
-      {count === 1
-        ? t('bots.folders.one', '1 needs you')
-        : t('bots.folders.many', '{{count}} need you', { count })}
-    </button>
+    <>
+      {badges.map(({ key, count, label, tone, glyph, pressed, onClick }) => (
+        <button
+          key={key}
+          type="button"
+          title={label}
+          aria-label={label}
+          aria-pressed={pressed}
+          data-bot-badge={key}
+          className={cn(FOLDER_BADGE_CLASS, pressed && 'ring-2 ring-ring/60')}
+          onClick={(event) => {
+            event.stopPropagation()
+            onClick()
+          }}
+        >
+          {glyph}
+          <span className={cn('font-medium', tone)}>{clampCount(count)}</span>
+        </button>
+      ))}
+    </>
   )
 }
 
@@ -132,7 +244,12 @@ export function BotFolderRow({
   onPointerDown,
   dragging,
   filtered,
-  showFilterHint = true
+  showFilterHint = true,
+  globalPressed = false,
+  folderPressed = false,
+  onToggleGlobal = noop,
+  onToggleFolder = noop,
+  onJumpDone = noop
 }: {
   row: FolderRow<Entry>
   permissions: ReadonlySet<string>
@@ -141,12 +258,24 @@ export function BotFolderRow({
   dragging: boolean
   filtered: boolean
   showFilterHint?: boolean
+  /** G is on: every folder's dot badge shows pressed. */
+  globalPressed?: boolean
+  /** F(this folder) is on: this folder's spinner badge shows pressed. */
+  folderPressed?: boolean
+  /** Optional so render-only callers (tests, fixtures) need no filter state; absent means no-op. */
+  onToggleGlobal?: () => void
+  onToggleFolder?: () => void
+  onJumpDone?: () => void
 }) {
   const t = useTranslate()
   const menu = useContext(FolderMenuContext)
-  const { folder, members } = row
+  const { folder } = row
+  // A filtered row keeps its full members in `all`: size and badge counts never shrink.
+  const members = rowMembers(row)
   const elsewhere = poppedOutBotEntryKeys(members, useWindowOwnershipIndex())
   const unread = folder.folded && members.some((e) => e.home.isUnread)
+  const { count: needsYou, waiting } = useFolderAttention(members, permissions)
+  const { sessions: runningSessions, runningBots, doneUnread } = useFolderRunning(members)
   return (
     <div data-bot-folder={folder.id} className={cn('rounded-lg', dragging && 'opacity-50')}>
       <ContextMenu>
@@ -194,15 +323,24 @@ export function BotFolderRow({
                   )}
                   <div
                     className={cn(
-                      'flex min-w-0 text-xs leading-4 text-muted-foreground',
+                      'flex min-w-0 items-center text-xs leading-4 text-muted-foreground',
                       elsewhere.size > 0 && 'in-data-[worktree-sidebar-drag-preview]:hidden'
                     )}
                   >
-                    {folder.folded ? (
-                      <FoldedLine members={members} permissions={permissions} onReview={onReview} />
-                    ) : (
-                      <FolderSize members={members} />
-                    )}
+                    <FolderSize members={members} />
+                    <FolderBadges
+                      needsYou={needsYou}
+                      waiting={waiting}
+                      runningBots={runningBots}
+                      runningSessions={runningSessions}
+                      doneUnread={doneUnread}
+                      globalPressed={globalPressed}
+                      folderPressed={folderPressed}
+                      onReview={onReview}
+                      onToggleGlobal={onToggleGlobal}
+                      onToggleFolder={onToggleFolder}
+                      onJumpDone={onJumpDone}
+                    />
                   </div>
                 </>
               }
@@ -236,8 +374,10 @@ export function BotFolderRow({
                 className={cn(
                   // Pointer events fall to the row, so a drag can start on the name.
                   'pointer-events-none min-w-0 truncate rounded-sm text-left text-[13px] leading-5 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
-                  // A read bot's grey, and an unread one's weight.
-                  unread ? 'font-semibold text-foreground' : 'font-normal text-foreground/80'
+                  // A read bot's grey, and an unread or needs-you folder's weight.
+                  unread || needsYou > 0
+                    ? 'font-semibold text-foreground'
+                    : 'font-normal text-foreground/80'
                 )}
                 aria-expanded={!folder.folded}
               >
